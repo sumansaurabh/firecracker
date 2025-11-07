@@ -52,14 +52,17 @@ initiated.
 When a microvm having a vsock device attached is started, Firecracker will begin
 listening on an AF_UNIX socket (e.g. `/path/to/v.sock`). When the host needs to
 initiate a connection, it should connect to that Unix socket, then send a
-connect command, in text form, specifying the destination AF_VSOCK port:
-"CONNECT PORT\\n". Where PORT is the decimal port number, and "\\n" is EOL
-(ASCII 0x0A). Following that, the same connection will be forwarded by
-Firecracker to the guest software listening on that port, thus establishing the
-requested channel. If the connection has been established, Firecracker will send
-an acknowledgement message to the connecting end (host-side), in the form "OK
-PORT\\n", where `PORT` is the vsock port number assigned to the host end. If no
-one is listening, Firecracker will terminate the host connection.
+connect command, in text form, specifying the destination AF_VSOCK port and
+optionally the socket type:
+"CONNECT PORT [SOCKET_TYPE]\\n". Where PORT is the decimal port number,
+SOCKET_TYPE is either "stream" or "seqpacket" (defaults to "stream" if omitted),
+and "\\n" is EOL (ASCII 0x0A). Following that, the same connection will be
+forwarded by Firecracker to the guest software listening on that port, thus
+establishing the requested channel. If the connection has been established,
+Firecracker will send an acknowledgement message to the connecting end
+(host-side), in the form "OK PORT\\n", where `PORT` is the vsock port number
+assigned to the host end. If no one is listening, Firecracker will terminate the
+host connection.
 
 Client A initiates connection to Server A in [figure below](#vsock-connections):
 
@@ -124,6 +127,39 @@ the guest will be forwarded to AF_UNIX sockets expected to be listening at
 `./v.sock_<port_num>`. I.e. a guest connection to port 52 will get forwarded to
 `./v.sock_52`.
 
+## Socket Types
+
+Firecracker vsock supports two socket types as defined in the virtio-vsock
+specification:
+
+### SOCK_STREAM (default)
+
+Stream sockets provide a reliable, connection-oriented, byte-stream communication
+channel. Data is delivered in the same order it was sent, but message boundaries
+are not preserved. Multiple writes may be combined into a single read, and a
+single write may be split across multiple reads.
+
+### SOCK_SEQPACKET
+
+Sequenced-packet sockets provide a reliable, connection-oriented communication
+channel that preserves message boundaries. Each `send()` operation on the sender
+side corresponds to exactly one `recv()` operation on the receiver side, with the
+same data length. This is useful for protocols that need to maintain packet
+boundaries without implementing their own framing.
+
+To use SEQPACKET sockets:
+
+- **Guest-initiated connections**: Create an `AF_VSOCK` socket with
+  `SOCK_SEQPACKET` type. The host-side Unix socket will automatically be created
+  with the matching `SOCK_SEQPACKET` type.
+  
+- **Host-initiated connections**: Specify "seqpacket" in the connect command:
+  `CONNECT PORT seqpacket\n`. The host-side Unix socket must be created with
+  `SOCK_SEQPACKET` type.
+
+**Note**: The socket type must match on both ends of the connection. A STREAM
+socket cannot communicate with a SEQPACKET socket.
+
 ## Examples
 
 The examples below assume a running microvm, with a vsock device configured as
@@ -171,6 +207,48 @@ chosen port on the host (CID=2):
 ```bash
 socat - VSOCK-CONNECT:2:52
 ```
+
+### Using SEQPACKET Sockets
+
+#### Host to Guest with SEQPACKET
+
+On the guest side, listen with a SEQPACKET socket:
+
+```bash
+socat VSOCK-LISTEN:52,fork,socktype=5 -
+```
+
+Note: `socktype=5` specifies `SOCK_SEQPACKET` (value 5 on Linux).
+
+On the host side, connect and specify the seqpacket socket type:
+
+```bash
+$ socat - UNIX-CONNECT:./v.sock
+CONNECT 52 seqpacket
+```
+
+The connection acknowledgement will be displayed:
+
+```console
+OK 1073741824
+```
+
+#### Guest to Host with SEQPACKET
+
+On the host side, create a SEQPACKET Unix socket:
+
+```bash
+socat - UNIX-LISTEN:./v.sock_52,socktype=5
+```
+
+On the guest side, connect using a SEQPACKET socket:
+
+```bash
+socat - VSOCK-CONNECT:2:52,socktype=5
+```
+
+With SEQPACKET sockets, each message sent will be received as a complete,
+separate message on the other end, preserving packet boundaries.
 
 ## Known issues
 

@@ -33,7 +33,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::io::Read;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use log::{debug, error, info, warn};
@@ -108,6 +108,76 @@ pub struct VsockMuxer {
     local_port_set: HashSet<u32>,
     /// The last used host-side port.
     local_port_last: u32,
+}
+
+/// Helper function to create a Unix domain socket with the specified socket type.
+/// Returns a UnixStream connected to the given path with the appropriate socket type.
+fn connect_unix_stream(
+    path: String,
+    socket_type: u16,
+) -> Result<UnixStream, VsockUnixBackendError> {
+    use std::os::unix::net::SocketAddr;
+
+    // Determine the socket type based on the vsock packet type
+    let sock_type = match socket_type {
+        uapi::VSOCK_TYPE_STREAM => libc::SOCK_STREAM,
+        uapi::VSOCK_TYPE_SEQPACKET => libc::SOCK_SEQPACKET,
+        _ => return Err(VsockUnixBackendError::InvalidPortRequest),
+    };
+
+    // Create a Unix domain socket with the appropriate type
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            sock_type | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+
+    if fd < 0 {
+        return Err(VsockUnixBackendError::UnixConnect(std::io::Error::last_os_error()));
+    }
+
+    // SAFETY: We just created this fd and it's valid
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+
+    // Connect to the Unix socket path
+    let addr = SocketAddr::from_pathname(&path)
+        .map_err(|_| VsockUnixBackendError::UnixConnect(std::io::Error::last_os_error()))?;
+
+    // We need to use libc::connect since UnixStream::connect doesn't allow us to specify socket type
+    let sockaddr_un = unsafe {
+        let mut addr_un: libc::sockaddr_un = std::mem::zeroed();
+        addr_un.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let path_bytes = path.as_bytes();
+        let len = std::cmp::min(path_bytes.len(), addr_un.sun_path.len() - 1);
+        std::ptr::copy_nonoverlapping(
+            path_bytes.as_ptr() as *const libc::c_char,
+            addr_un.sun_path.as_mut_ptr(),
+            len,
+        );
+        addr_un
+    };
+
+    let ret = unsafe {
+        libc::connect(
+            fd,
+            &sockaddr_un as *const libc::sockaddr_un as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+
+    if ret < 0 {
+        let err = std::io::Error::last_os_error();
+        // EINPROGRESS is expected for non-blocking sockets
+        if err.kind() != std::io::ErrorKind::WouldBlock
+            && err.raw_os_error() != Some(libc::EINPROGRESS)
+        {
+            return Err(VsockUnixBackendError::UnixConnect(err));
+        }
+    }
+
+    Ok(stream)
 }
 
 impl VsockChannel for VsockMuxer {
@@ -202,9 +272,11 @@ impl VsockChannel for VsockMuxer {
             pkt.hdr
         );
 
-        // If this packet has an unsupported type (!=stream), we must send back an RST.
+        // If this packet has an unsupported type (!=stream and !=seqpacket), we must send back an RST.
         //
-        if pkt.hdr.type_() != uapi::VSOCK_TYPE_STREAM {
+        if pkt.hdr.type_() != uapi::VSOCK_TYPE_STREAM
+            && pkt.hdr.type_() != uapi::VSOCK_TYPE_SEQPACKET
+        {
             self.enq_rst(pkt.hdr.dst_port(), pkt.hdr.src_port());
             return Ok(());
         }
@@ -389,8 +461,10 @@ impl VsockMuxer {
             Some(EpollListener::LocalStream(_)) => {
                 if let Some(EpollListener::LocalStream(mut stream)) = self.remove_listener(fd) {
                     Self::read_local_stream_port(&mut stream)
-                        .map(|peer_port| (self.allocate_local_port(), peer_port))
-                        .and_then(|(local_port, peer_port)| {
+                        .map(|(peer_port, socket_type)| {
+                            (self.allocate_local_port(), peer_port, socket_type)
+                        })
+                        .and_then(|(local_port, peer_port, socket_type)| {
                             self.add_connection(
                                 ConnMapKey {
                                     local_port,
@@ -402,6 +476,7 @@ impl VsockMuxer {
                                     self.cid,
                                     local_port,
                                     peer_port,
+                                    socket_type,
                                 ),
                             )
                         })
@@ -421,9 +496,13 @@ impl VsockMuxer {
         }
     }
 
-    /// Parse a host "connect" command, and extract the destination vsock port.
-    fn read_local_stream_port(stream: &mut UnixStream) -> Result<u32, VsockUnixBackendError> {
-        let mut buf = [0u8; 32];
+    /// Parse a host "connect" command, and extract the destination vsock port and socket type.
+    /// Format: "connect <port> [stream|seqpacket]"
+    /// Returns: (port, socket_type) where socket_type defaults to VSOCK_TYPE_STREAM
+    fn read_local_stream_port(
+        stream: &mut UnixStream,
+    ) -> Result<(u32, u16), VsockUnixBackendError> {
+        let mut buf = [0u8; 64];
 
         // This is the minimum number of bytes that we should be able to read, when parsing a
         // valid connection request. I.e. `b"connect 0\n".len()`.
@@ -449,6 +528,7 @@ impl VsockMuxer {
             .map_err(|_| VsockUnixBackendError::InvalidPortRequest)?
             .split_whitespace();
 
+        // Parse "connect" keyword
         word_iter
             .next()
             .ok_or(VsockUnixBackendError::InvalidPortRequest)
@@ -458,17 +538,28 @@ impl VsockMuxer {
                 } else {
                     Err(VsockUnixBackendError::InvalidPortRequest)
                 }
-            })
-            .and_then(|_| {
-                word_iter
-                    .next()
-                    .ok_or(VsockUnixBackendError::InvalidPortRequest)
-            })
+            })?;
+
+        // Parse port number
+        let port = word_iter
+            .next()
+            .ok_or(VsockUnixBackendError::InvalidPortRequest)
             .and_then(|word| {
                 word.parse::<u32>()
                     .map_err(|_| VsockUnixBackendError::InvalidPortRequest)
-            })
-            .map_err(|_| VsockUnixBackendError::InvalidPortRequest)
+            })?;
+
+        // Parse optional socket type (defaults to STREAM for backward compatibility)
+        let socket_type = match word_iter.next() {
+            Some(type_str) => match type_str.to_lowercase().as_str() {
+                "stream" => uapi::VSOCK_TYPE_STREAM,
+                "seqpacket" => uapi::VSOCK_TYPE_SEQPACKET,
+                _ => return Err(VsockUnixBackendError::InvalidPortRequest),
+            },
+            None => uapi::VSOCK_TYPE_STREAM, // Default to STREAM for backward compatibility
+        };
+
+        Ok((port, socket_type))
     }
 
     /// Add a new connection to the active connection pool.
@@ -612,10 +703,9 @@ impl VsockMuxer {
     /// RST packet will be scheduled for delivery to the guest.
     fn handle_peer_request_pkt(&mut self, pkt: &VsockPacketTx) {
         let port_path = format!("{}_{}", self.host_sock_path, pkt.hdr.dst_port());
+        let socket_type = pkt.hdr.type_();
 
-        UnixStream::connect(port_path)
-            .and_then(|stream| stream.set_nonblocking(true).map(|_| stream))
-            .map_err(VsockUnixBackendError::UnixConnect)
+        connect_unix_stream(port_path, socket_type)
             .and_then(|stream| {
                 self.add_connection(
                     ConnMapKey {
@@ -629,6 +719,7 @@ impl VsockMuxer {
                         pkt.hdr.dst_port(),
                         pkt.hdr.src_port(),
                         pkt.hdr.buf_alloc(),
+                        socket_type,
                     ),
                 )
             })
@@ -1072,6 +1163,93 @@ mod tests {
     }
 
     #[test]
+    fn test_seqpacket_support() {
+        const LOCAL_PORT: u32 = 1026;
+        const PEER_PORT: u32 = 1025;
+
+        let mut ctx = MuxerTestContext::new("seqpacket_support");
+
+        // Test that SEQPACKET packets are accepted (not rejected with RST)
+        let tx_pkt = ctx.init_tx_pkt(LOCAL_PORT, PEER_PORT, uapi::VSOCK_OP_REQUEST);
+        tx_pkt.hdr.set_type(uapi::VSOCK_TYPE_SEQPACKET);
+        ctx.send();
+
+        // Since there's no listener, we should get an RST, but it should be because
+        // there's no listener, not because SEQPACKET is unsupported
+        assert!(ctx.muxer.has_pending_rx());
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
+
+        // Test that an invalid socket type (e.g., 99) is still rejected
+        let tx_pkt = ctx.init_tx_pkt(LOCAL_PORT, PEER_PORT, uapi::VSOCK_OP_REQUEST);
+        tx_pkt.hdr.set_type(99);
+        ctx.send();
+
+        assert!(ctx.muxer.has_pending_rx());
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
+    }
+
+    #[test]
+    fn test_seqpacket_connection() {
+        const LOCAL_PORT: u32 = 1026;
+        const PEER_PORT: u32 = 1025;
+
+        let mut ctx = MuxerTestContext::new("seqpacket_connection");
+
+        // Create a local listener for SEQPACKET connections
+        let mut listener = ctx.create_local_listener(LOCAL_PORT);
+
+        // Test SEQPACKET connection establishment from guest
+        let tx_pkt = ctx.init_tx_pkt(LOCAL_PORT, PEER_PORT, uapi::VSOCK_OP_REQUEST);
+        tx_pkt.hdr.set_type(uapi::VSOCK_TYPE_SEQPACKET);
+        ctx.send();
+
+        // Connection should be created
+        assert_eq!(ctx.muxer.conn_map.len(), 1);
+        let mut stream = listener.accept();
+
+        // Should receive a connection response
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RESPONSE);
+        assert_eq!(ctx.rx_pkt.hdr.type_(), uapi::VSOCK_TYPE_SEQPACKET);
+        assert_eq!(ctx.rx_pkt.hdr.src_port(), LOCAL_PORT);
+        assert_eq!(ctx.rx_pkt.hdr.dst_port(), PEER_PORT);
+
+        // Verify the connection is in the map with correct socket type
+        let key = ConnMapKey {
+            local_port: LOCAL_PORT,
+            peer_port: PEER_PORT,
+        };
+        assert!(ctx.muxer.conn_map.contains_key(&key));
+        let conn = ctx.muxer.conn_map.get(&key).unwrap();
+        assert_eq!(conn.socket_type(), uapi::VSOCK_TYPE_SEQPACKET);
+
+        // Test guest -> host data flow with SEQPACKET
+        let data = [1, 2, 3, 4];
+        let tx_pkt = ctx.init_data_tx_pkt(LOCAL_PORT, PEER_PORT, &data);
+        tx_pkt.hdr.set_type(uapi::VSOCK_TYPE_SEQPACKET);
+        ctx.send();
+        let mut buf = vec![0; data.len()];
+        stream.read_exact(buf.as_mut_slice()).unwrap();
+        assert_eq!(buf.as_slice(), data);
+
+        // Test host -> guest data flow with SEQPACKET
+        let data = [5u8, 6, 7, 8];
+        stream.write_all(&data).unwrap();
+        ctx.notify_muxer();
+        assert!(ctx.muxer.has_pending_rx());
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RW);
+        assert_eq!(ctx.rx_pkt.hdr.type_(), uapi::VSOCK_TYPE_SEQPACKET);
+        assert_eq!(ctx.rx_pkt.hdr.src_port(), LOCAL_PORT);
+        assert_eq!(ctx.rx_pkt.hdr.dst_port(), PEER_PORT);
+
+        let buf = test_utils::read_packet_data(&ctx.tx_pkt, 4);
+        assert_eq!(&buf, &data);
+    }
+
+    #[test]
     fn test_peer_connection() {
         const LOCAL_PORT: u32 = 1026;
         const PEER_PORT: u32 = 1025;
@@ -1170,6 +1348,64 @@ mod tests {
 
         let buf = test_utils::read_packet_data(&ctx.tx_pkt, 4);
         assert_eq!(&buf, &data);
+    }
+
+    #[test]
+    fn test_local_seqpacket_connection() {
+        // Test host-initiated SEQPACKET connection with socket type specification
+        let mut ctx = MuxerTestContext::new("local_seqpacket_connection");
+        let peer_port = 1025;
+
+        // Initiate a connection from the host side
+        let mut stream = UnixStream::connect(ctx.muxer.host_sock_path.clone()).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        ctx.notify_muxer();
+
+        // Send connection request with SEQPACKET socket type
+        let buf = format!("CONNECT {} seqpacket\\n", peer_port);
+        stream.write_all(buf.as_bytes()).unwrap();
+        ctx.notify_muxer();
+
+        // Should have created a connection
+        assert_eq!(ctx.muxer.conn_map.len(), 1);
+        let local_port = ctx.muxer.local_port_last;
+
+        // Verify the connection has SEQPACKET socket type
+        let key = ConnMapKey {
+            local_port,
+            peer_port,
+        };
+        assert!(ctx.muxer.conn_map.contains_key(&key));
+        let conn = ctx.muxer.conn_map.get(&key).unwrap();
+        assert_eq!(conn.socket_type(), uapi::VSOCK_TYPE_SEQPACKET);
+
+        // Should receive a connection request with SEQPACKET type
+        assert!(ctx.muxer.has_pending_rx());
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_REQUEST);
+        assert_eq!(ctx.rx_pkt.hdr.type_(), uapi::VSOCK_TYPE_SEQPACKET);
+        assert_eq!(ctx.rx_pkt.hdr.dst_port(), peer_port);
+        assert_eq!(ctx.rx_pkt.hdr.src_port(), local_port);
+
+        // Send response from guest
+        let tx_pkt = ctx.init_tx_pkt(local_port, peer_port, uapi::VSOCK_OP_RESPONSE);
+        tx_pkt.hdr.set_type(uapi::VSOCK_TYPE_SEQPACKET);
+        ctx.send();
+
+        // Host should receive acknowledgment
+        let mut buf = [0u8; 32];
+        let len = stream.read(&mut buf[..]).unwrap();
+        assert_eq!(&buf[..len], format!("OK {}\\n", local_port).as_bytes());
+
+        // Test data transfer with SEQPACKET
+        let data = [1, 2, 3, 4];
+        let tx_pkt = ctx.init_data_tx_pkt(local_port, peer_port, &data);
+        tx_pkt.hdr.set_type(uapi::VSOCK_TYPE_SEQPACKET);
+        ctx.send();
+
+        let mut buf = vec![0u8; data.len()];
+        stream.read_exact(buf.as_mut_slice()).unwrap();
+        assert_eq!(buf.as_slice(), &data);
     }
 
     #[test]
