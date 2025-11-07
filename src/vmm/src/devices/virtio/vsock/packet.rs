@@ -58,7 +58,8 @@ pub struct VsockPacketHeader {
     dst_port: u32,
     // Data length (in bytes) - may be 0, if there is no data buffer.
     len: u32,
-    // Socket type. Currently, only connection-oriented streams are defined by the vsock protocol.
+    // Socket type. Supports VSOCK_TYPE_STREAM (connection-oriented stream) and
+    // VSOCK_TYPE_SEQPACKET (connection-oriented, message-oriented).
     type_: u16,
     // Operation ID - one of the VSOCK_OP_* values; e.g.
     // - VSOCK_OP_RW: a data packet;

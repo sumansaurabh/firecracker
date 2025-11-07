@@ -202,9 +202,10 @@ impl VsockChannel for VsockMuxer {
             pkt.hdr
         );
 
-        // If this packet has an unsupported type (!=stream), we must send back an RST.
+        // If this packet has an unsupported type (!=stream and !=seqpacket), we must send back an RST.
         //
-        if pkt.hdr.type_() != uapi::VSOCK_TYPE_STREAM {
+        let pkt_type = pkt.hdr.type_();
+        if pkt_type != uapi::VSOCK_TYPE_STREAM && pkt_type != uapi::VSOCK_TYPE_SEQPACKET {
             self.enq_rst(pkt.hdr.dst_port(), pkt.hdr.src_port());
             return Ok(());
         }
@@ -389,8 +390,12 @@ impl VsockMuxer {
             Some(EpollListener::LocalStream(_)) => {
                 if let Some(EpollListener::LocalStream(mut stream)) = self.remove_listener(fd) {
                     Self::read_local_stream_port(&mut stream)
-                        .map(|peer_port| (self.allocate_local_port(), peer_port))
-                        .and_then(|(local_port, peer_port)| {
+                        .and_then(|peer_port| {
+                            // Get the socket type from the Unix socket
+                            Self::get_unix_socket_type(&stream)
+                                .map(|sock_type| (self.allocate_local_port(), peer_port, sock_type))
+                        })
+                        .and_then(|(local_port, peer_port, sock_type)| {
                             self.add_connection(
                                 ConnMapKey {
                                     local_port,
@@ -402,6 +407,7 @@ impl VsockMuxer {
                                     self.cid,
                                     local_port,
                                     peer_port,
+                                    sock_type,
                                 ),
                             )
                         })
@@ -417,6 +423,42 @@ impl VsockMuxer {
                     fd, event_set
                 );
                 METRICS.muxer_event_fails.inc();
+            }
+        }
+    }
+
+    /// Get the socket type from a Unix socket using getsockopt.
+    fn get_unix_socket_type(stream: &UnixStream) -> Result<u16, VsockUnixBackendError> {
+        let fd = stream.as_raw_fd();
+        let mut sock_type: libc::c_int = 0;
+        let mut len: libc::socklen_t = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+
+        // SAFETY: getsockopt is safe to call with valid arguments
+        let ret = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                &mut sock_type as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            )
+        };
+
+        if ret != 0 {
+            return Err(VsockUnixBackendError::UnixRead(std::io::Error::last_os_error()));
+        }
+
+        // Map Unix socket types to vsock socket types
+        match sock_type {
+            libc::SOCK_STREAM => Ok(uapi::VSOCK_TYPE_STREAM),
+            libc::SOCK_SEQPACKET => Ok(uapi::VSOCK_TYPE_SEQPACKET),
+            _ => {
+                // Unsupported socket type, default to STREAM for compatibility
+                warn!(
+                    "vsock: unsupported Unix socket type {}, defaulting to STREAM",
+                    sock_type
+                );
+                Ok(uapi::VSOCK_TYPE_STREAM)
             }
         }
     }
@@ -612,11 +654,27 @@ impl VsockMuxer {
     /// RST packet will be scheduled for delivery to the guest.
     fn handle_peer_request_pkt(&mut self, pkt: &VsockPacketTx) {
         let port_path = format!("{}_{}", self.host_sock_path, pkt.hdr.dst_port());
+        let requested_sock_type = pkt.hdr.type_();
 
         UnixStream::connect(port_path)
             .and_then(|stream| stream.set_nonblocking(true).map(|_| stream))
             .map_err(VsockUnixBackendError::UnixConnect)
             .and_then(|stream| {
+                // Verify that the Unix socket type matches the requested vsock socket type
+                let unix_sock_type = Self::get_unix_socket_type(&stream)?;
+                if unix_sock_type != requested_sock_type {
+                    warn!(
+                        "vsock: socket type mismatch for port {}: requested {:?}, found {:?}",
+                        pkt.hdr.dst_port(),
+                        requested_sock_type,
+                        unix_sock_type
+                    );
+                    return Err(VsockUnixBackendError::UnixConnect(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "socket type mismatch",
+                    )));
+                }
+
                 self.add_connection(
                     ConnMapKey {
                         local_port: pkt.hdr.dst_port(),
@@ -629,6 +687,7 @@ impl VsockMuxer {
                         pkt.hdr.dst_port(),
                         pkt.hdr.src_port(),
                         pkt.hdr.buf_alloc(),
+                        requested_sock_type,
                     ),
                 )
             })
@@ -1027,15 +1086,15 @@ mod tests {
     fn test_bad_peer_pkt() {
         const LOCAL_PORT: u32 = 1026;
         const PEER_PORT: u32 = 1025;
-        const SOCK_DGRAM: u16 = 2;
+        const SOCK_DGRAM: u16 = 3; // Changed from 2 to 3, since 2 is now SEQPACKET
 
         let mut ctx = MuxerTestContext::new("bad_peer_pkt");
         let tx_pkt = ctx.init_tx_pkt(LOCAL_PORT, PEER_PORT, uapi::VSOCK_OP_REQUEST);
         tx_pkt.hdr.set_type(SOCK_DGRAM);
         ctx.send();
 
-        // The guest sent a SOCK_DGRAM packet. Per the vsock spec, we need to reply with an RST
-        // packet, since vsock only supports stream sockets.
+        // The guest sent a SOCK_DGRAM packet. We need to reply with an RST
+        // packet, since vsock only supports STREAM and SEQPACKET sockets.
         assert!(ctx.muxer.has_pending_rx());
         ctx.recv();
         assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
