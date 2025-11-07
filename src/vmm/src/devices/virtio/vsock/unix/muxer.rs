@@ -202,9 +202,11 @@ impl VsockChannel for VsockMuxer {
             pkt.hdr
         );
 
-        // If this packet has an unsupported type (!=stream), we must send back an RST.
+        // If this packet has an unsupported type (not STREAM or SEQPACKET), we must send back an RST.
         //
-        if pkt.hdr.type_() != uapi::VSOCK_TYPE_STREAM {
+        if pkt.hdr.type_() != uapi::VSOCK_TYPE_STREAM
+            && pkt.hdr.type_() != uapi::VSOCK_TYPE_SEQPACKET
+        {
             self.enq_rst(pkt.hdr.dst_port(), pkt.hdr.src_port());
             return Ok(());
         }
@@ -333,6 +335,84 @@ impl VsockMuxer {
         &self.host_sock_path
     }
 
+    /// Create a Unix stream with the specified socket type (SOCK_STREAM or SOCK_SEQPACKET).
+    fn create_unix_stream(path: &str, vsock_type: u16) -> std::io::Result<UnixStream> {
+        use std::os::unix::io::FromRawFd;
+        use std::path::Path;
+
+        // Determine the socket type based on the vsock packet type
+        let sock_type = match vsock_type {
+            uapi::VSOCK_TYPE_STREAM => libc::SOCK_STREAM,
+            uapi::VSOCK_TYPE_SEQPACKET => libc::SOCK_SEQPACKET,
+            _ => libc::SOCK_STREAM, // Default to SOCK_STREAM for unknown types
+        };
+
+        // Create a Unix domain socket with the appropriate type
+        // SAFETY: This is safe because we're creating a valid Unix domain socket
+        let fd = unsafe { libc::socket(libc::AF_UNIX, sock_type | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // Set non-blocking mode
+        // SAFETY: fd is a valid file descriptor we just created
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
+        if flags < 0 {
+            unsafe { libc::close(fd) };
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            unsafe { libc::close(fd) };
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // Connect to the Unix socket
+        let path_bytes = Path::new(path).as_os_str().as_encoded_bytes();
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+
+        if path_bytes.len() >= addr.sun_path.len() {
+            unsafe { libc::close(fd) };
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path too long",
+            ));
+        }
+
+        // SAFETY: We've checked the length above
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                path_bytes.as_ptr(),
+                addr.sun_path.as_mut_ptr() as *mut u8,
+                path_bytes.len(),
+            );
+        }
+
+        let addr_len = std::mem::size_of::<libc::sa_family_t>() + path_bytes.len();
+        // SAFETY: fd is valid, addr is properly initialized
+        let ret = unsafe {
+            libc::connect(
+                fd,
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                addr_len as libc::socklen_t,
+            )
+        };
+
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            // EINPROGRESS is expected for non-blocking sockets
+            if err.kind() != std::io::ErrorKind::WouldBlock
+                && err.raw_os_error() != Some(libc::EINPROGRESS)
+            {
+                unsafe { libc::close(fd) };
+                return Err(err);
+            }
+        }
+
+        // SAFETY: fd is a valid Unix socket file descriptor
+        Ok(unsafe { UnixStream::from_raw_fd(fd) })
+    }
+
     /// Handle/dispatch an epoll event to its listener.
     fn handle_event(&mut self, fd: RawFd, event_set: EventSet) {
         debug!(
@@ -402,6 +482,7 @@ impl VsockMuxer {
                                     self.cid,
                                     local_port,
                                     peer_port,
+                                    uapi::VSOCK_TYPE_STREAM,
                                 ),
                             )
                         })
@@ -612,9 +693,10 @@ impl VsockMuxer {
     /// RST packet will be scheduled for delivery to the guest.
     fn handle_peer_request_pkt(&mut self, pkt: &VsockPacketTx) {
         let port_path = format!("{}_{}", self.host_sock_path, pkt.hdr.dst_port());
+        let socket_type = pkt.hdr.type_();
 
-        UnixStream::connect(port_path)
-            .and_then(|stream| stream.set_nonblocking(true).map(|_| stream))
+        Self::create_unix_stream(&port_path, socket_type)
+            
             .map_err(VsockUnixBackendError::UnixConnect)
             .and_then(|stream| {
                 self.add_connection(
@@ -629,6 +711,7 @@ impl VsockMuxer {
                         pkt.hdr.dst_port(),
                         pkt.hdr.src_port(),
                         pkt.hdr.buf_alloc(),
+                        pkt.hdr.type_(),
                     ),
                 )
             })
